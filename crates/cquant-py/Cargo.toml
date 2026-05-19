@@ -1,0 +1,15 @@
+[package]
+name    = "cquant-py"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name       = "cquant_py"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+cquant-portfolio = { path = "../cquant-portfolio" }
+pyo3.workspace   = true
+rust_decimal.workspace = true

@@ -1,0 +1,13 @@
+[package]
+name    = "cquant-portfolio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+cquant-core          = { path = "../cquant-core" }
+cquant-event-engine  = { path = "../cquant-event-engine" }
+serde.workspace      = true
+serde_json.workspace = true
+rust_decimal.workspace = true

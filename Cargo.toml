@@ -1,0 +1,20 @@
+[workspace]
+members = [
+    "crates/cquant-core",
+    "crates/cquant-event-engine",
+    "crates/cquant-portfolio",
+    "crates/cquant-py",
+]
+default-members = ["crates/cquant-py"]
+resolver = "2"
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+license = "Proprietary"
+
+[workspace.dependencies]
+pyo3           = { version = "0.22", features = ["abi3-py312"] }
+serde          = { version = "1",    features = ["derive"] }
+serde_json     = "1"
+rust_decimal   = { version = "1.36", features = ["serde"] }
