@@ -10,6 +10,9 @@ name       = "cquant_py"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+cquant-event-engine = { path = "../cquant-event-engine" }
 cquant-portfolio = { path = "../cquant-portfolio" }
+numpy            = "0.22"
 pyo3 = { workspace = true, features = ["extension-module"] }
+serde_json.workspace = true
 rust_decimal.workspace = true
