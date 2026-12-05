@@ -2,14 +2,16 @@
 //!
 //! Python interface:
 //!   from cquant_py import CostModel, RiskSnapshot, cost_model_cn, cost_model_us
-//!   from cquant_py import fill_simulate  # R1 Rust fill kernel (CQUANT_RUST_FILL=1)
+//!   from cquant_py import fill_simulate  # R1/R1.5 Rust fill kernel (CQUANT_RUST_FILL=1)
 
 use std::str::FromStr;
 
-use cquant_event_engine::fill_kernel::{fill_simulate as fill_simulate_core, FillKernelConfig, FillSimulateInput};
+use cquant_event_engine::fill_kernel::{
+    fill_simulate as fill_simulate_core, FillKernelConfig, PriceMatrices, RawPriceRows,
+};
 use cquant_portfolio::costs::CostModel;
 use cquant_portfolio::risk::RiskSnapshot;
-use numpy::{PyReadonlyArray1, PyReadonlyArray2};
+use numpy::PyReadonlyArray1;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -100,33 +102,49 @@ fn cost_model_hk() -> PyCostModel {
     PyCostModel { inner: CostModel::for_hk() }
 }
 
-/// R1 Rust fill kernel — bit-exact port of ``AShareFillSimulator``'s day
-/// loop, selected via ``CQUANT_RUST_FILL=1`` (see
-/// fill_simulator._simulate_rust for the calling convention and
+/// R1/R1.5 Rust fill kernel — bit-exact port of ``AShareFillSimulator``'s
+/// day loop (R1) plus the dense-matrix lookup construction (R1.5, the
+/// ``_ArrayPriceLookup.build`` port), selected via ``CQUANT_RUST_FILL=1``
+/// (see fill_simulator._simulate_rust for the calling convention and
 /// python/tests/unit/test_rust_fill_parity.py for the parity contract).
 ///
-/// Data plane: numpy int32 epoch-day date vectors, a Python list of asset
-/// ids, dense C-contiguous float64 matrices [n_dates × n_assets] (built by
-/// ``_ArrayPriceLookup``), and a JSON config carrying the serialized
-/// CostModel rates and the resolved price-limit board parameters. Returns
-/// a dict of parallel lists (``fills_*`` / ``snap_*`` keys).
+/// Data plane (R1.5, raw rows — zero-copy numpy views): weight vectors
+/// (int32 epoch-day dates, asset-id strings, float64 weights), the price
+/// calendar (sorted-unique int32 epoch days), per-row int32 dates and
+/// uint32 Categorical asset codes + the category list, per-field float64
+/// value arrays (nulls pre-encoded as NaN) with optional bool null masks,
+/// and a JSON config carrying the serialized CostModel rates and the
+/// resolved price-limit board parameters. Returns a dict of parallel lists
+/// (``fills_*`` / ``snap_*`` keys).
 #[allow(clippy::too_many_arguments)]
 #[pyfunction]
+#[pyo3(signature = (
+    w_dates, w_assets, w_weights, uniq_dates, row_dates, row_codes, categories,
+    open, open_nulls, high, high_nulls, low, low_nulls,
+    close, close_nulls, volume, volume_nulls, adj_factor, adj_factor_nulls,
+    initial_cash, config_json,
+))]
 fn fill_simulate<'py>(
     py: Python<'py>,
     w_dates: PyReadonlyArray1<'py, i32>,
     w_assets: Vec<String>,
     w_weights: PyReadonlyArray1<'py, f64>,
-    p_dates: PyReadonlyArray1<'py, i32>,
-    asset_ids: Vec<String>,
-    open: PyReadonlyArray2<'py, f64>,
-    high: PyReadonlyArray2<'py, f64>,
-    low: PyReadonlyArray2<'py, f64>,
-    close: PyReadonlyArray2<'py, f64>,
-    volume: PyReadonlyArray2<'py, f64>,
-    adj_factor: PyReadonlyArray2<'py, f64>,
-    prev_close: PyReadonlyArray2<'py, f64>,
-    present: PyReadonlyArray2<'py, bool>,
+    uniq_dates: PyReadonlyArray1<'py, i32>,
+    row_dates: PyReadonlyArray1<'py, i32>,
+    row_codes: PyReadonlyArray1<'py, u32>,
+    categories: Vec<String>,
+    open: PyReadonlyArray1<'py, f64>,
+    open_nulls: Option<PyReadonlyArray1<'py, bool>>,
+    high: PyReadonlyArray1<'py, f64>,
+    high_nulls: Option<PyReadonlyArray1<'py, bool>>,
+    low: PyReadonlyArray1<'py, f64>,
+    low_nulls: Option<PyReadonlyArray1<'py, bool>>,
+    close: PyReadonlyArray1<'py, f64>,
+    close_nulls: Option<PyReadonlyArray1<'py, bool>>,
+    volume: PyReadonlyArray1<'py, f64>,
+    volume_nulls: Option<PyReadonlyArray1<'py, bool>>,
+    adj_factor: PyReadonlyArray1<'py, f64>,
+    adj_factor_nulls: Option<PyReadonlyArray1<'py, bool>>,
     initial_cash: f64,
     config_json: &str,
 ) -> PyResult<Bound<'py, PyDict>> {
@@ -140,29 +158,39 @@ fn fill_simulate<'py>(
                 .map_err(|_| PyValueError::new_err("fill_simulate: 1-D input not contiguous"))?
         };
     }
-    macro_rules! slice2 {
+    macro_rules! mask1 {
         ($arr:expr) => {
-            $arr.as_slice()
-                .map_err(|_| PyValueError::new_err("fill_simulate: matrix not C-contiguous"))?
+            $arr.as_ref().and_then(|a| a.as_slice().ok())
         };
     }
 
-    let input = FillSimulateInput {
-        w_dates: slice1!(w_dates),
-        w_assets: &w_assets,
-        w_weights: slice1!(w_weights),
-        p_dates: slice1!(p_dates),
-        asset_ids: &asset_ids,
-        open: slice2!(open),
-        high: slice2!(high),
-        low: slice2!(low),
-        close: slice2!(close),
-        volume: slice2!(volume),
-        adj_factor: slice2!(adj_factor),
-        prev_close: slice2!(prev_close),
-        present: slice2!(present),
-        initial_cash,
+    let raw = RawPriceRows {
+        uniq_dates: slice1!(uniq_dates),
+        row_dates: slice1!(row_dates),
+        row_codes: slice1!(row_codes),
+        categories: &categories,
+        open: slice1!(open),
+        open_nulls: mask1!(open_nulls),
+        high: slice1!(high),
+        high_nulls: mask1!(high_nulls),
+        low: slice1!(low),
+        low_nulls: mask1!(low_nulls),
+        close: slice1!(close),
+        close_nulls: mask1!(close_nulls),
+        volume: slice1!(volume),
+        volume_nulls: mask1!(volume_nulls),
+        adj_factor: slice1!(adj_factor),
+        adj_factor_nulls: mask1!(adj_factor_nulls),
     };
+    let matrices = PriceMatrices::build(&raw)
+        .map_err(|e| PyValueError::new_err(format!("fill_simulate: {e}")))?;
+
+    let input = matrices.input(
+        slice1!(w_dates),
+        &w_assets,
+        slice1!(w_weights),
+        initial_cash,
+    );
 
     let out = fill_simulate_core(&input, &config)
         .map_err(|e| PyValueError::new_err(format!("fill_simulate: {e}")))?;

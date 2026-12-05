@@ -33,7 +33,10 @@
 //!   else main_board)
 //! - [S17] price validity band 0.5 ≤ close/prev_close ≤ 2.0
 //! - [S18] prev_close = previous *available* row's close per asset
-//!   (computed Python-side by _ArrayPriceLookup, consumed from matrices)
+//!   (R1.5: computed inside the kernel by [`PriceMatrices::build`], the
+//!   bit-exact port of _ArrayPriceLookup.build — duplicate (date, asset)
+//!   rows read the final scattered close and the frame-later row's prev
+//!   wins the back-scatter, matching the numpy gather/sort/scatter path)
 //! - [S20] delisted/absent rows → price 0.0 → NAV contribution zero,
 //!   sell unreachable (price ≤ 0 reject)
 //! - [S21] volume ≤ 0 rows → participation exemption (no clip, no slip)
@@ -110,9 +113,11 @@ pub struct FillKernelConfig {
 // Input / output
 // ---------------------------------------------------------------------------
 
-/// Borrowed kernel input — dense row-major matrices [n_dates × n_assets]
-/// exactly as built by ``_ArrayPriceLookup`` (Python-side, bit-locked vs
-/// the dict oracle by test_fill_equivalence.py).
+/// Borrowed kernel input — dense row-major matrices [n_dates × n_assets].
+/// R1 took them pre-built from ``_ArrayPriceLookup`` (Python/Polars); R1.5
+/// builds them kernel-side from raw rows via [`PriceMatrices::build`]
+/// (bit-exact port; the Python columnar builder stays as the flag-off
+/// oracle, bit-locked vs the dict path by test_fill_equivalence.py).
 pub struct FillSimulateInput<'a> {
     /// Weight-row trade dates as epoch days (sorted processing is derived).
     pub w_dates: &'a [i32],
@@ -122,7 +127,9 @@ pub struct FillSimulateInput<'a> {
     pub w_weights: &'a [f64],
     /// Price calendar dates as epoch days (sorted unique of the prices).
     pub p_dates: &'a [i32],
-    /// Asset universe of the price matrices (sorted unique).
+    /// Asset universe of the price matrices (matrix column order — with
+    /// R1.5 this is Categorical-code order, an internal layout detail:
+    /// every observable output is keyed by asset *string*).
     pub asset_ids: &'a [String],
     pub open: &'a [f64],
     pub high: &'a [f64],
@@ -131,11 +138,305 @@ pub struct FillSimulateInput<'a> {
     pub volume: &'a [f64],
     pub adj_factor: &'a [f64],
     pub prev_close: &'a [f64],
-    /// Row presence matrix (kept for interface completeness; absent cells
-    /// are already 0.0 across every consumed field).
-    #[allow(dead_code)]
-    pub present: &'a [bool],
     pub initial_cash: f64,
+}
+
+/// Borrowed raw price rows (frame order) — the R1.5 bridge input.
+///
+/// Produced by ``AShareFillSimulator._simulate_rust`` as zero-copy numpy
+/// views: field arrays carry raw float64 values with nulls pre-encoded as
+/// NaN (Polars ``to_numpy``); the ``*_nulls`` masks preserve the
+/// null-vs-literal-NaN distinction of the columnar oracle (null → default,
+/// NaN → propagates). Asset identity crosses as Categorical physical codes
+/// (``cast(Categorical).to_physical()``) plus the category list — codes are
+/// matrix column indices by construction, so no per-row string hashing.
+pub struct RawPriceRows<'a> {
+    /// Sorted unique trade dates as epoch days (the matrix row calendar;
+    /// sortedness is validated — prev_close derives chronology from it).
+    pub uniq_dates: &'a [i32],
+    /// Per-row trade dates as epoch days (frame order).
+    pub row_dates: &'a [i32],
+    /// Per-row asset codes indexing ``categories`` (frame order).
+    pub row_codes: &'a [u32],
+    /// code -> asset_id string (Polars ``cat.get_categories()``).
+    pub categories: &'a [String],
+    pub open: &'a [f64],
+    pub open_nulls: Option<&'a [bool]>,
+    pub high: &'a [f64],
+    pub high_nulls: Option<&'a [bool]>,
+    pub low: &'a [f64],
+    pub low_nulls: Option<&'a [bool]>,
+    pub close: &'a [f64],
+    pub close_nulls: Option<&'a [bool]>,
+    pub volume: &'a [f64],
+    pub volume_nulls: Option<&'a [bool]>,
+    /// default 1.0; null **or 0.0** coerces to 1.0 (zero_to — S22 truthiness).
+    pub adj_factor: &'a [f64],
+    pub adj_factor_nulls: Option<&'a [bool]>,
+}
+
+/// Owned dense price matrices — the Rust-side ``_ArrayPriceLookup``
+/// equivalent. Feeds [`fill_simulate`] through [`Self::input`].
+#[derive(Debug, Default)]
+pub struct PriceMatrices {
+    pub p_dates: Vec<i32>,
+    pub asset_ids: Vec<String>,
+    pub open: Vec<f64>,
+    pub high: Vec<f64>,
+    pub low: Vec<f64>,
+    pub close: Vec<f64>,
+    pub volume: Vec<f64>,
+    pub adj_factor: Vec<f64>,
+    pub prev_close: Vec<f64>,
+}
+
+impl PriceMatrices {
+    /// Build the dense matrices from raw rows — bit-exact port of
+    /// ``_ArrayPriceLookup.build`` (the columnar twin of the dict oracle):
+    ///
+    /// - per-field coercion: null → default, then 0.0 → zero_to (adj only);
+    ///   literal NaN propagates untouched;
+    /// - scatter in frame order with last-write-wins on duplicate
+    ///   (date, asset) rows (numpy ``mat[di, ai] = vals`` semantics);
+    /// - prev_close [S18]: previous *available* row's close per asset in
+    ///   chronological order, first row per asset = own close; duplicates
+    ///   read the *final* scattered close (numpy gathers post-scatter) and
+    ///   the frame-later row's prev wins the scatter;
+    /// - absent cells stay 0.0 (dense zero-init).
+    ///
+    /// Fast path: when per-asset dates are non-decreasing in frame order
+    /// (every layout DuckDB/Polars produce — day-major and asset-major
+    /// alike), prev_close is a single sequential carry walk. Shuffled
+    /// frames fall back to a decorated (asset-col, date-row, row) sort —
+    /// the generic port of the numpy lexsort path.
+    pub fn build(raw: &RawPriceRows<'_>) -> Result<Self, String> {
+        let n = raw.row_dates.len();
+        let n_dates = raw.uniq_dates.len();
+        let n_assets = raw.categories.len();
+        for (name, len) in [
+            ("row_dates", raw.row_dates.len()),
+            ("row_codes", raw.row_codes.len()),
+            ("open", raw.open.len()),
+            ("high", raw.high.len()),
+            ("low", raw.low.len()),
+            ("close", raw.close.len()),
+            ("volume", raw.volume.len()),
+            ("adj_factor", raw.adj_factor.len()),
+        ] {
+            if len != n {
+                return Err(format!(
+                    "fill_kernel: raw column {name} has {len} values, expected {n} rows"
+                ));
+            }
+        }
+        for (name, len) in [
+            ("open_nulls", raw.open_nulls.map_or(0, <[bool]>::len)),
+            ("high_nulls", raw.high_nulls.map_or(0, <[bool]>::len)),
+            ("low_nulls", raw.low_nulls.map_or(0, <[bool]>::len)),
+            ("close_nulls", raw.close_nulls.map_or(0, <[bool]>::len)),
+            ("volume_nulls", raw.volume_nulls.map_or(0, <[bool]>::len)),
+            ("adj_factor_nulls", raw.adj_factor_nulls.map_or(0, <[bool]>::len)),
+        ] {
+            if len != 0 && len != n {
+                return Err(format!(
+                    "fill_kernel: null mask {name} has {len} values, expected {n} rows"
+                ));
+            }
+        }
+        if raw.uniq_dates.windows(2).any(|w| w[0] >= w[1]) {
+            return Err(
+                "fill_kernel: uniq_dates must be strictly ascending (prev_close \
+                 derives chronology from the date index)"
+                    .to_string(),
+            );
+        }
+
+        // date → row index. Compact epoch-day spans (any realistic backtest
+        // window) use a direct i32-offset table; wide/sparse spans fall back
+        // to a hash map.
+        enum DateRow {
+            Compact { base: i32, idx: Vec<u32> },
+            Sparse(HashMap<i32, u32>),
+        }
+        impl DateRow {
+            #[inline]
+            fn get(&self, d: i32) -> Option<u32> {
+                match self {
+                    DateRow::Compact { base, idx } => {
+                        d.checked_sub(*base)
+                            .and_then(|o| usize::try_from(o).ok())
+                            .and_then(|o| idx.get(o).copied())
+                            .filter(|&v| v != u32::MAX)
+                    }
+                    DateRow::Sparse(m) => m.get(&d).copied(),
+                }
+            }
+        }
+        let date_row = match (raw.uniq_dates.first(), raw.uniq_dates.last()) {
+            (Some(&first), Some(&last)) => {
+                let span = usize::try_from(last - first).unwrap_or(usize::MAX);
+                if span / (n_dates.max(1)) <= 8 {
+                    let mut idx = vec![u32::MAX; span + 1];
+                    for (i, &d) in raw.uniq_dates.iter().enumerate() {
+                        idx[(d - first) as usize] = i as u32;
+                    }
+                    DateRow::Compact { base: first, idx }
+                } else {
+                    DateRow::Sparse(
+                        raw.uniq_dates.iter().enumerate().map(|(i, &d)| (d, i as u32)).collect(),
+                    )
+                }
+            }
+            _ => DateRow::Compact { base: 0, idx: Vec::new() },
+        };
+
+        // Per-row flat matrix cell = date_row * n_assets + asset code, fused
+        // with the per-asset date-order probe for the prev_close fast path.
+        let mut cell: Vec<usize> = Vec::with_capacity(n);
+        let mut last_d: Vec<i32> = vec![i32::MIN; n_assets]; // per-asset last seen date
+        let mut frame_sorted = true;
+        for r in 0..n {
+            let d = raw.row_dates[r];
+            let row = date_row.get(d).ok_or_else(|| {
+                format!("fill_kernel: row {r} trade date {d} missing from uniq_dates")
+            })? as usize;
+            let col = raw.row_codes[r] as usize;
+            if col >= n_assets {
+                return Err(format!(
+                    "fill_kernel: row {r} asset code {} >= categories len {n_assets}",
+                    raw.row_codes[r]
+                ));
+            }
+            cell.push(row * n_assets + col);
+            if d < last_d[col] {
+                frame_sorted = false; // shuffled frame: generic sort path
+            }
+            last_d[col] = d;
+        }
+
+        let cells = n_dates * n_assets;
+        // Fused per-field scatter (frame order ⇒ last write wins on duplicate
+        // cells, matching the numpy fancy-index scatter).
+        type FieldSpec<'a> = (&'a [f64], Option<&'a [bool]>, f64, Option<f64>);
+        let fields: [FieldSpec<'_>; 6] = [
+            (raw.open, raw.open_nulls, 0.0, None),
+            (raw.high, raw.high_nulls, 0.0, None),
+            (raw.low, raw.low_nulls, 0.0, None),
+            (raw.close, raw.close_nulls, 0.0, None),
+            (raw.volume, raw.volume_nulls, 0.0, None),
+            (raw.adj_factor, raw.adj_factor_nulls, 1.0, Some(1.0)),
+        ];
+        let mut mats: [Vec<f64>; 6] = [
+            vec![0.0; cells],
+            vec![0.0; cells],
+            vec![0.0; cells],
+            vec![0.0; cells],
+            vec![0.0; cells],
+            vec![0.0; cells],
+        ];
+        for r in 0..n {
+            let idx = cell[r];
+            for (f, &(vals, nulls, default, zero_to)) in fields.iter().enumerate() {
+                let mut v = if nulls.is_some_and(|m| m[r]) { default } else { vals[r] };
+                if let Some(z) = zero_to {
+                    if v == 0.0 {
+                        v = z;
+                    }
+                }
+                mats[f][idx] = v;
+            }
+        }
+        let [open, high, low, close, volume, adj_factor] = mats;
+
+        // Gather AFTER the close scatter — duplicates read the final cell
+        // value, matching ``mats["close"][di, ai]`` in the numpy path.
+        let close_flat: Vec<f64> = cell.iter().map(|&idx| close[idx]).collect();
+        let mut prev = vec![0.0f64; n];
+        if frame_sorted {
+            // Sequential carry walk: per-asset last *available* close in frame
+            // order == chronological order (probed above). Equal dates
+            // (duplicate rows) carry the final close, exactly like the sorted
+            // walk's ``close_flat[previous sorted row]``.
+            let mut carry: Vec<Option<f64>> = vec![None; n_assets];
+            for r in 0..n {
+                let col = raw.row_codes[r] as usize;
+                let own = close_flat[r];
+                prev[r] = carry[col].unwrap_or(own);
+                carry[col] = Some(own);
+            }
+        } else {
+            // Generic path: decorated (asset-col, date-row, row) total order —
+            // the row tiebreak substitutes for sort stability; the walk
+            // mirrors the numpy lexsort semantics bit-for-bit. Decorating
+            // once avoids per-comparison random re-reads of ``cell``.
+            let mut decorated: Vec<(u64, u32)> = (0..n as u32)
+                .map(|r| {
+                    let idx = cell[r as usize];
+                    let key = (((idx % n_assets) as u64) << 32) | ((idx / n_assets) as u64);
+                    (key, r)
+                })
+                .collect();
+            decorated.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+            for i in 0..n {
+                let (kr, r) = decorated[i];
+                let ru = r as usize;
+                let own = close_flat[ru];
+                if i > 0 {
+                    let (kp, rp) = decorated[i - 1];
+                    // same asset column (key high half) ⇒ prev = previous
+                    // available row's close
+                    if kr >> 32 == kp >> 32 {
+                        prev[ru] = close_flat[rp as usize];
+                        continue;
+                    }
+                }
+                prev[ru] = own;
+            }
+        }
+        // Back-scatter in frame order: the frame-later duplicate row wins,
+        // matching prev_sorted[argsort(order)] scattered row-by-row.
+        let mut prev_close = vec![0.0f64; cells];
+        for (r, &idx) in cell.iter().enumerate() {
+            prev_close[idx] = prev[r];
+        }
+
+        Ok(Self {
+            p_dates: raw.uniq_dates.to_vec(),
+            asset_ids: raw.categories.to_vec(),
+            open,
+            high,
+            low,
+            close,
+            volume,
+            adj_factor,
+            prev_close,
+        })
+    }
+
+    /// Adapt the owned matrices (+ borrowed weights) into the kernel input.
+    pub fn input<'a>(
+        &'a self,
+        w_dates: &'a [i32],
+        w_assets: &'a [String],
+        w_weights: &'a [f64],
+        initial_cash: f64,
+    ) -> FillSimulateInput<'a> {
+        FillSimulateInput {
+            w_dates,
+            w_assets,
+            w_weights,
+            p_dates: &self.p_dates,
+            asset_ids: &self.asset_ids,
+            open: &self.open,
+            high: &self.high,
+            low: &self.low,
+            close: &self.close,
+            volume: &self.volume,
+            adj_factor: &self.adj_factor,
+            prev_close: &self.prev_close,
+            initial_cash,
+        }
+    }
 }
 
 /// Columnar kernel output; converted to the Python dict of lists by the
@@ -687,7 +988,6 @@ pub fn fill_simulate(input: &FillSimulateInput<'_>, config: &FillKernelConfig) -
         ("volume", input.volume.len()),
         ("adj_factor", input.adj_factor.len()),
         ("prev_close", input.prev_close.len()),
-        ("present", input.present.len()),
     ] {
         if len != n_dates * n_assets {
             return Err(format!(
@@ -931,9 +1231,167 @@ mod tests {
             w_dates: &[], w_assets: &[], w_weights: &[],
             p_dates: &[], asset_ids: &[],
             open: &[], high: &[], low: &[], close: &[], volume: &[],
-            adj_factor: &[], prev_close: &[], present: &[],
+            adj_factor: &[], prev_close: &[],
             initial_cash: 0.0,
         };
         assert!(fill_simulate(&input, &c).is_err());
+    }
+
+    // -------------------------------------------------------------------------
+    // PriceMatrices::build (R1.5 lookup preparation) — semantics locked to
+    // _ArrayPriceLookup.build; bit-level parity vs the Python paths is
+    // enforced by test_rust_fill_parity.py + GA/GB/GC/GAP1 rust gates.
+    // -------------------------------------------------------------------------
+
+    const D0: i32 = 19_000; // epoch days, strictly ascending fixtures below
+
+    fn raw_rows(
+        uniq: &[i32],
+        rows: &[(i32, u32, f64, Option<bool>)], // (date, code, close, null?)
+        cats: &[&str],
+    ) -> (Vec<i32>, Vec<String>, RawPriceRows<'static>) {
+        // leaks are test-only fixtures (tiny, process-lived)
+        let uniq_o: &'static [i32] = Box::leak(uniq.to_vec().into_boxed_slice());
+        let dates_o: &'static [i32] = Box::leak(rows.iter().map(|r| r.0).collect::<Vec<_>>().into_boxed_slice());
+        let codes_o: &'static [u32] = Box::leak(rows.iter().map(|r| r.1).collect::<Vec<_>>().into_boxed_slice());
+        let cats_o: &'static [String] = Box::leak(cats.iter().map(|s| s.to_string()).collect::<Vec<_>>().into_boxed_slice());
+        let vals_o: &'static [f64] = Box::leak(rows.iter().map(|r| r.2).collect::<Vec<_>>().into_boxed_slice());
+        let nulls_o: Option<&'static [bool]> = if rows.iter().any(|r| r.3.is_some()) {
+            Some(Box::leak(rows.iter().map(|r| r.3.unwrap_or(false)).collect::<Vec<_>>().into_boxed_slice()))
+        } else {
+            None
+        };
+        // Every field mirrors close (only close affects observable prev_close
+        // semantics; coercion is field-wise identical and covered below).
+        let raw = RawPriceRows {
+            uniq_dates: uniq_o,
+            row_dates: dates_o,
+            row_codes: codes_o,
+            categories: cats_o,
+            open: vals_o, open_nulls: nulls_o,
+            high: vals_o, high_nulls: nulls_o,
+            low: vals_o, low_nulls: nulls_o,
+            close: vals_o, close_nulls: nulls_o,
+            volume: vals_o, volume_nulls: nulls_o,
+            adj_factor: vals_o, adj_factor_nulls: nulls_o,
+        };
+        (uniq.to_vec(), cats.iter().map(|s| s.to_string()).collect(), raw)
+    }
+
+    #[test]
+    fn prepare_prev_close_gap_semantics() {
+        // asset 0: d0, d1, d3 (gap at d2); asset 1: d0, d1.
+        let uniq = [D0, D0 + 1, D0 + 3];
+        let rows = [
+            (D0, 0, 10.0, None),
+            (D0 + 1, 0, 11.0, None),
+            (D0 + 3, 0, 13.0, None), // gap: prev = 11.0 (d1), not d2
+            (D0, 1, 20.0, None),
+            (D0 + 1, 1, 21.0, None),
+        ];
+        let (_, _, raw) = raw_rows(&uniq, &rows, &["A", "B"]);
+        let m = PriceMatrices::build(&raw).unwrap();
+        // n_dates=3, n_assets=2, row-major [date][asset]
+        let at = |mat: &[f64], d: usize, a: usize| mat[d * 2 + a];
+        assert_eq!(at(&m.prev_close, 0, 0), 10.0); // first row: own close
+        assert_eq!(at(&m.prev_close, 1, 0), 10.0);
+        assert_eq!(at(&m.prev_close, 2, 0), 11.0); // d3 (row 2) → prev = d1 close
+        assert_eq!(at(&m.prev_close, 0, 1), 20.0);
+        assert_eq!(at(&m.prev_close, 1, 1), 20.0);
+        assert_eq!(at(&m.close, 2, 0), 13.0); // absent (d3, B) cell stays 0.0
+        assert_eq!(at(&m.close, 2, 1), 0.0);
+    }
+
+    #[test]
+    fn prepare_duplicate_rows_last_wins() {
+        // two rows for (d0, A): close 10 then 12 → final cell 12; prev of the
+        // duplicate cell = frame-later row's prev (see build doc comment).
+        let uniq = [D0, D0 + 1];
+        let rows = [
+            (D0, 0, 10.0, None),
+            (D0, 0, 12.0, None),
+            (D0 + 1, 0, 15.0, None),
+        ];
+        let (_, _, raw) = raw_rows(&uniq, &rows, &["A"]);
+        let m = PriceMatrices::build(&raw).unwrap();
+        assert_eq!(m.close[0], 12.0); // last write wins
+        // sorted rows [r0, r1 (same cell), r2]: close_flat = [12, 12, 15];
+        // prev[r0] = own = 12; prev[r1] = close_flat[r0] = 12; prev[r2] = 12;
+        // back-scatter frame order → cell(d0) = prev[r1] = 12.
+        assert_eq!(m.prev_close[0], 12.0);
+        assert_eq!(m.prev_close[1], 12.0); // d1 prev = final d0 close (12)
+    }
+
+    #[test]
+    fn prepare_null_and_zero_coercion() {
+        // null → default; literal NaN propagates; adj 0.0/null → 1.0.
+        let uniq = [D0, D0 + 1];
+        // (date, code, value, null) — value NaN for the literal-NaN row.
+        let rows = [
+            (D0, 0, 0.0, Some(true)),   // null close → 0.0; null adj → 1.0
+            (D0 + 1, 0, f64::NAN, None), // literal NaN → propagates in every field
+        ];
+        let (_, _, raw) = raw_rows(&uniq, &rows, &["A"]);
+        let m = PriceMatrices::build(&raw).unwrap();
+        assert_eq!(m.close[0], 0.0); // null → default 0.0
+        assert_eq!(m.adj_factor[0], 1.0); // null adj → default 1.0
+        assert!(m.close[1].is_nan()); // literal NaN propagates
+        assert!(m.adj_factor[1].is_nan()); // NaN ≠ 0.0 → zero_to does not fire
+
+        // adj 0.0 (non-null) → 1.0 (zero_to), close 0.0 stays 0.0.
+        let rows2 = [(D0, 0, 0.0, None)];
+        let (_, _, raw2) = raw_rows(&[D0], &rows2, &["A"]);
+        let m2 = PriceMatrices::build(&raw2).unwrap();
+        assert_eq!(m2.close[0], 0.0);
+        assert_eq!(m2.adj_factor[0], 1.0);
+    }
+
+    #[test]
+    fn prepare_shuffled_frame_fallback_matches_sorted() {
+        // Same logical table, two frame orders: day-major (fast path) and
+        // deliberately shuffled (generic decorated-sort path) — the built
+        // matrices must be identical.
+        let uniq = [D0, D0 + 1, D0 + 2];
+        let sorted_rows = [
+            (D0, 0, 10.0, None), (D0, 1, 20.0, None),
+            (D0 + 1, 0, 11.0, None), (D0 + 1, 1, 21.0, None),
+            (D0 + 2, 0, 12.0, None), (D0 + 2, 1, 22.0, None),
+        ];
+        let shuffled_rows = [
+            (D0 + 1, 0, 11.0, None), (D0 + 2, 1, 22.0, None),
+            (D0, 0, 10.0, None), (D0, 1, 20.0, None),
+            (D0 + 2, 0, 12.0, None), (D0 + 1, 1, 21.0, None),
+        ];
+        let (_, _, raw_a) = raw_rows(&uniq, &sorted_rows, &["A", "B"]);
+        let (_, _, raw_b) = raw_rows(&uniq, &shuffled_rows, &["A", "B"]);
+        let ma = PriceMatrices::build(&raw_a).unwrap();
+        let mb = PriceMatrices::build(&raw_b).unwrap();
+        assert_eq!(ma.prev_close, mb.prev_close);
+        assert_eq!(ma.close, mb.close);
+        assert_eq!(ma.open, mb.open);
+        assert_eq!(ma.adj_factor, mb.adj_factor);
+        // spot-check the expected prev semantics (2 assets, stride 2)
+        assert_eq!(ma.prev_close[0], 10.0); // A first: own
+        assert_eq!(ma.prev_close[2], 10.0); // A d1: prev = d0
+        assert_eq!(ma.prev_close[4], 11.0); // A d2: prev = d1
+        assert_eq!(ma.prev_close[3], 20.0); // B d1: prev = d0
+    }
+
+    #[test]
+    fn prepare_input_validation_fails_loud() {
+        // row date missing from uniq_dates
+        let (_, _, raw) = raw_rows(&[D0], &[(D0 + 5, 0, 1.0, None)], &["A"]);
+        assert!(PriceMatrices::build(&raw).is_err());
+        // unsorted uniq_dates (prev_close chronology would silently corrupt)
+        let rows: Vec<(i32, u32, f64, Option<bool>)> = vec![];
+        let (_, _, raw2) = raw_rows(&[D0 + 1, D0], &rows, &["A"]);
+        assert!(PriceMatrices::build(&raw2).is_err());
+        // code out of categories range
+        let (_, _, raw3) = raw_rows(&[D0], &[(D0, 7, 1.0, None)], &["A"]);
+        assert!(PriceMatrices::build(&raw3).is_err());
+        // empty rows (prices empty, weights may not be) builds fine
+        let rows4: Vec<(i32, u32, f64, Option<bool>)> = vec![];
+        let (_, _, raw4) = raw_rows(&[], &rows4, &[]);
+        assert!(PriceMatrices::build(&raw4).is_ok());
     }
 }
