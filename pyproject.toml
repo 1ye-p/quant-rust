@@ -8,5 +8,6 @@ dynamic = ["version"]
 requires-python = ">=3.12"
 
 [tool.maturin]
-python-source = "../python"
+# Pure Rust extension wheel (no mixed-project python-source shim — the
+# cquant_py import target is the cdylib itself).
 manifest-path = "crates/cquant-py/Cargo.toml"

@@ -9,7 +9,17 @@ publish = false
 name       = "cquant_py"
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = []
+# Don't link libpython into the cdylib (symbols resolve from the host
+# interpreter at load time). maturin enables this feature automatically
+# when building the wheel; `cargo test` keeps the plain linked build.
+extension-module = ["pyo3/extension-module"]
+
 [dependencies]
+cquant-event-engine = { path = "../cquant-event-engine" }
 cquant-portfolio = { path = "../cquant-portfolio" }
+numpy            = "0.22"  # rust-numpy: pyo3 0.22 line
 pyo3.workspace   = true
+serde_json.workspace = true
 rust_decimal.workspace = true

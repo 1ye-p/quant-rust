@@ -1,3 +1,11 @@
+//! cquant-event-engine — event-driven backtest primitives.
+//!
+//! R1: [`fill_kernel`] is the bit-exact Rust port of the vectorized engine's
+//! A-share fill day loop (parity-gated by python/tests/unit/test_rust_fill_parity.py);
+//! the bar/order types below are the (still placeholder) event-engine surface.
+
+pub mod fill_kernel;
+
 use cquant_core::{OrderSide, OrderType, Price, Timestamp};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};

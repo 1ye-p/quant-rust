@@ -41,7 +41,7 @@ impl CostModel {
         Self {
             commission_rate:  d("0.0003"),
             min_commission:   d("5.0"),
-            stamp_duty_rate:  d("0.001"),
+            stamp_duty_rate:  d("0.0005"),
             stamp_duty_side:  StampDutySide::SellOnly,
             slippage_rate:    d("0.0001"),
             market:           Market::CN,
@@ -123,7 +123,8 @@ mod tests {
     #[test]
     fn cn_stamp_duty_sell() {
         let m = CostModel::for_cn();
-        assert_eq!(m.stamp_duty(d("100000"), true), d("100.00"));
+        // 2023-08-28 halving: 0.05% sell-side (parity with python costs.py)
+        assert_eq!(m.stamp_duty(d("100000"), true), d("50.00"));
     }
 
     #[test]
@@ -135,7 +136,7 @@ mod tests {
     #[test]
     fn cn_total_cost_sell() {
         let m = CostModel::for_cn();
-        assert_eq!(m.total_cost(d("100000"), true), d("140.00"));
+        assert_eq!(m.total_cost(d("100000"), true), d("90.00"));
     }
 
     #[test]
