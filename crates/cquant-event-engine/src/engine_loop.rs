@@ -230,7 +230,9 @@ pub struct EngineLoopInput {
     pub sig_offsets: Vec<u32>,
     pub sig_assets: Vec<String>,
     pub sig_strengths: Vec<f64>,
-    /// 0 = long, 1 = short, 2 = other.
+    /// 0 = long, 1 = short, 2 = other non-null direction, 3 = null
+    /// (nulls drop out of the EqualWeight direction comparisons, unlike
+    /// other strings; the default mode never reads direction).
     pub sig_directions: Vec<u8>,
     pub sizing_mode: SizingMode,
     /// Per-rebalance-day regime position_scale (empty vec = no regime_sm).
@@ -494,9 +496,11 @@ fn size_signals(sigs: &[(String, f64, u8)], mode: SizingMode) -> OrderedF64 {
                     }
                 }
             } else {
+                // direction != "short" — but a NULL direction drops out of
+                // the Polars comparison (code 3), unlike other strings (2).
                 let longs: Vec<&String> = active
                     .iter()
-                    .filter(|&&(_, _, d)| *d != 1)
+                    .filter(|&&(_, _, d)| *d != 1 && *d != 3)
                     .map(|(a, _, _)| a)
                     .collect();
                 if !longs.is_empty() {
