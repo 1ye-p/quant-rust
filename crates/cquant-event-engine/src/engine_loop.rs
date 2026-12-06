@@ -690,10 +690,15 @@ fn apply_risk_checks(
     gross_leverage: f64,
     drawdown: f64,
     out: &mut EngineLoopOutput,
-) -> OrderedF64 {
+) -> Result<OrderedF64, String> {
     let mut adjusted = OrderedF64::new();
     for (asset, weight) in weights.iter() {
+        // Python: price = lookup(...) or 0.0 — NaN is truthy and survives;
+        // then `price <= 0` is False for NaN and int(target/NaN) raises.
         let price = lk.price_on(td, asset).unwrap_or(0.0);
+        if price.is_nan() {
+            return Err("cannot convert float NaN to integer".to_string());
+        }
         if price <= 0.0 {
             continue;
         }
@@ -742,7 +747,7 @@ fn apply_risk_checks(
             adjusted.insert(asset, adjusted_value / initial_cash);
         }
     }
-    adjusted
+    Ok(adjusted)
 }
 
 // ---------------------------------------------------------------------------
@@ -1191,7 +1196,9 @@ pub fn engine_loop(input: &EngineLoopInput) -> Result<EngineLoopOutput, String> 
                 let mut gross_mv = 0.0f64;
                 for (aid, w) in committed.iter() {
                     if let Some(p) = lk.price_on(td, aid) {
-                        if p > 0.0 {
+                        // Python guard `price is None or price <= 0` — a NaN
+                        // close fails both <= 0 comparisons and is INCLUDED.
+                        if p > 0.0 || p.is_nan() {
                             gross_mv += input.initial_cash * w;
                         }
                     }
@@ -1206,7 +1213,7 @@ pub fn engine_loop(input: &EngineLoopInput) -> Result<EngineLoopOutput, String> 
                     gross,
                     current_drawdown,
                     &mut out,
-                );
+                )?;
             }
 
             if !weights_dict.is_empty() {
