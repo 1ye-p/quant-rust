@@ -1,2 +1,3 @@
 # Cargo build dir (pinned by .cargo/config.toml)
 /.target/
+/target/

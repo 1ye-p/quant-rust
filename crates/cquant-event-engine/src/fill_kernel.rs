@@ -188,6 +188,14 @@ pub struct PriceMatrices {
     pub volume: Vec<f64>,
     pub adj_factor: Vec<f64>,
     pub prev_close: Vec<f64>,
+    /// R2 engine-loop companions: per-cell row presence and non-null
+    /// close. The engine-side price lookups (entry prices, trailing
+    /// peaks, current-price maps) speak the *pivot* dialect — absent
+    /// cell ⇒ ``None``, null close ⇒ ``None`` — which the value matrices
+    /// alone (absent/null → 0.0) cannot express. Unused by
+    /// [`fill_simulate`].
+    pub present: Vec<bool>,
+    pub close_non_null: Vec<bool>,
 }
 
 impl PriceMatrices {
@@ -334,10 +342,18 @@ impl PriceMatrices {
             vec![0.0; cells],
             vec![0.0; cells],
         ];
+        // R2: presence + close-null bits (engine-loop pivot dialect).
+        let mut present = vec![false; cells];
+        let mut close_non_null = vec![false; cells];
         for r in 0..n {
             let idx = cell[r];
+            present[idx] = true;
             for (f, &(vals, nulls, default, zero_to)) in fields.iter().enumerate() {
-                let mut v = if nulls.is_some_and(|m| m[r]) { default } else { vals[r] };
+                let null = nulls.is_some_and(|m| m[r]);
+                if f == 3 {
+                    close_non_null[idx] = !null;
+                }
+                let mut v = if null { default } else { vals[r] };
                 if let Some(z) = zero_to {
                     if v == 0.0 {
                         v = z;
@@ -410,6 +426,8 @@ impl PriceMatrices {
             volume,
             adj_factor,
             prev_close,
+            present,
+            close_non_null,
         })
     }
 

@@ -4,6 +4,7 @@
 //! A-share fill day loop (parity-gated by python/tests/unit/test_rust_fill_parity.py);
 //! the bar/order types below are the (still placeholder) event-engine surface.
 
+pub mod engine_loop;
 pub mod fill_kernel;
 
 use cquant_core::{OrderSide, OrderType, Price, Timestamp};
