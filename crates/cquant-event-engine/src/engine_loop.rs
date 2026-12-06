@@ -421,7 +421,12 @@ impl<'a> EngineLookup<'a> {
         Self {
             n_assets: m.asset_ids.len(),
             date_row: m.p_dates.iter().enumerate().map(|(i, &d)| (d, i)).collect(),
-            asset_col: m.asset_ids.iter().enumerate().map(|(i, a)| (a.as_str(), i)).collect(),
+            asset_col: m
+                .asset_ids
+                .iter()
+                .enumerate()
+                .map(|(i, a)| (a.as_str(), i))
+                .collect(),
             close: &m.close,
             present: &m.present,
             close_non_null: &m.close_non_null,
@@ -801,10 +806,7 @@ fn check_exits_trailing(
             if drawdown < trail_pct {
                 exits.push(ForcedExitEvent {
                     asset_id: aid.clone(),
-                    reason: format!(
-                        "trailing_stop: drawdown {} from peak",
-                        fmt_pct(drawdown, 2)
-                    ),
+                    reason: format!("trailing_stop: drawdown {} from peak", fmt_pct(drawdown, 2)),
                     urgency: "high",
                     exit_fraction,
                 });
@@ -879,12 +881,20 @@ fn check_exits_global(
     // tp closest-first (threshold asc). Index order = severity.
     let sl_tiers: Option<Vec<TierSpec>> = stop_loss_tiers.as_ref().map(|t| {
         let mut v = t.clone();
-        v.sort_by(|a, b| b.threshold.partial_cmp(&a.threshold).unwrap_or(std::cmp::Ordering::Equal));
+        v.sort_by(|a, b| {
+            b.threshold
+                .partial_cmp(&a.threshold)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
         v
     });
     let tp_tiers: Option<Vec<TierSpec>> = take_profit_tiers.as_ref().map(|t| {
         let mut v = t.clone();
-        v.sort_by(|a, b| a.threshold.partial_cmp(&b.threshold).unwrap_or(std::cmp::Ordering::Equal));
+        v.sort_by(|a, b| {
+            a.threshold
+                .partial_cmp(&b.threshold)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
         v
     });
 
@@ -1306,23 +1316,30 @@ pub fn engine_loop(input: &EngineLoopInput) -> Result<EngineLoopOutput, String> 
 
             for policy in input.policies.iter().filter(|p| p.is_forced_exit()) {
                 let exits: Vec<ForcedExitEvent> = match policy {
-                    PolicySpec::FixedStopLoss { stop_pct, exit_fraction } => check_exits_fixed(
+                    PolicySpec::FixedStopLoss {
+                        stop_pct,
+                        exit_fraction,
+                    } => check_exits_fixed(
                         *stop_pct,
                         *exit_fraction,
                         &committed,
                         &current_prices,
                         &entry_prices,
                     ),
-                    PolicySpec::TrailingStopLoss { trail_pct, exit_fraction } => {
-                        check_exits_trailing(
-                            *trail_pct,
-                            *exit_fraction,
-                            &committed,
-                            &current_prices,
-                            &peaks,
-                        )
-                    }
-                    PolicySpec::AtrStopLoss { n_atr, exit_fraction } => check_exits_atr(
+                    PolicySpec::TrailingStopLoss {
+                        trail_pct,
+                        exit_fraction,
+                    } => check_exits_trailing(
+                        *trail_pct,
+                        *exit_fraction,
+                        &committed,
+                        &current_prices,
+                        &peaks,
+                    ),
+                    PolicySpec::AtrStopLoss {
+                        n_atr,
+                        exit_fraction,
+                    } => check_exits_atr(
                         *n_atr,
                         *exit_fraction,
                         &committed,
@@ -1518,7 +1535,11 @@ mod tests {
         for ai in 0..n_assets {
             for di in 0..n_dates {
                 let idx = di * n_assets + ai;
-                prev_close[idx] = if di == 0 { close[idx] } else { close[idx - n_assets] };
+                prev_close[idx] = if di == 0 {
+                    close[idx]
+                } else {
+                    close[idx - n_assets]
+                };
             }
         }
         PriceMatrices {
@@ -1608,12 +1629,7 @@ mod tests {
     fn s63_empty_signal_day_keeps_committed() {
         let days = [D0, D0 + 1, D0 + 2, D0 + 3];
         let mats = matrices(&days, &[("A", &[100.0; 4])]);
-        let sigs = vec![
-            vec![("A".into(), 1.0, 0u8)],
-            vec![],
-            vec![],
-            vec![],
-        ];
+        let sigs = vec![vec![("A".into(), 1.0, 0u8)], vec![], vec![], vec![]];
         let out = engine_loop(&input_for(days.to_vec(), mats, sigs, vec![])).unwrap();
         // Only d0's rebalance produces a T+1 row; empty days keep holdings.
         assert_eq!(out.weights.len(), 1);
@@ -1631,7 +1647,10 @@ mod tests {
         let days = [D0, D0 + 1, D0 + 2, D0 + 3];
         let mats = matrices(&days, &[("A", &[100.0, 100.0, 92.0, 92.0])]);
         let sigs = vec![vec![("A".into(), 1.0, 0u8)], vec![], vec![], vec![]];
-        let pol = PolicySpec::FixedStopLoss { stop_pct: -0.05, exit_fraction: 1.0 };
+        let pol = PolicySpec::FixedStopLoss {
+            stop_pct: -0.05,
+            exit_fraction: 1.0,
+        };
         let out = engine_loop(&input_for(days.to_vec(), mats, sigs, vec![pol])).unwrap();
         assert_eq!(out.forced_exits.len(), 1);
         assert_eq!(out.forced_exits[0].trade_date, D0 + 2);
@@ -1641,7 +1660,10 @@ mod tests {
             .weights
             .iter()
             .any(|w| w.trade_date == D0 + 2 && w.asset_id == "A" && w.target_weight == 0.0);
-        assert!(same_day, "S37: forced-exit row must be dated the trigger day");
+        assert!(
+            same_day,
+            "S37: forced-exit row must be dated the trigger day"
+        );
         // Fill executes on the trigger day.
         assert_eq!(out.fills.fills_trade_date.last(), Some(&(D0 + 2)));
         assert_eq!(out.fills.fills_side.last(), Some(&"sell".to_string()));
@@ -1673,7 +1695,10 @@ mod tests {
         let pol = PolicySpec::GlobalStop {
             stop_loss_pct: Some(-0.05),
             take_profit_pct: None,
-            stop_loss_tiers: Some(vec![TierSpec { threshold: -0.05, fraction: 0.995 }]),
+            stop_loss_tiers: Some(vec![TierSpec {
+                threshold: -0.05,
+                fraction: 0.995,
+            }]),
             take_profit_tiers: None,
             tier_rearm_buffer: 0.005,
         };
@@ -1685,7 +1710,10 @@ mod tests {
             .filter(|w| w.trade_date == D0 + 2 && w.asset_id == "A")
             .collect();
         assert!(d2_rows.iter().any(|w| w.target_weight == 0.0));
-        assert!(out.weights.iter().all(|w| !(w.asset_id == "A" && w.target_weight > 0.0 && w.target_weight < 0.01)));
+        assert!(out
+            .weights
+            .iter()
+            .all(|w| !(w.asset_id == "A" && w.target_weight > 0.0 && w.target_weight < 0.01)));
     }
 
     #[test]
@@ -1694,12 +1722,7 @@ mod tests {
         // empty signals (B3) → d3 recovered.
         let days = [D0, D0 + 1, D0 + 2, D0 + 3];
         let mats = matrices(&days, &[("A", &[100.0; 4])]);
-        let sigs = vec![
-            vec![("A".into(), 1.0, 0u8)],
-            vec![],
-            vec![],
-            vec![],
-        ];
+        let sigs = vec![vec![("A".into(), 1.0, 0u8)], vec![], vec![], vec![]];
         let mut input = input_for(days.to_vec(), mats, sigs, vec![]);
         input.regime_scales = vec![1.0, 0.0, 0.0, 1.0];
         let out = engine_loop(&input).unwrap();

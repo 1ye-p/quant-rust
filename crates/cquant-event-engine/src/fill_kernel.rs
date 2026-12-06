@@ -243,7 +243,10 @@ impl PriceMatrices {
             ("low_nulls", raw.low_nulls.map_or(0, <[bool]>::len)),
             ("close_nulls", raw.close_nulls.map_or(0, <[bool]>::len)),
             ("volume_nulls", raw.volume_nulls.map_or(0, <[bool]>::len)),
-            ("adj_factor_nulls", raw.adj_factor_nulls.map_or(0, <[bool]>::len)),
+            (
+                "adj_factor_nulls",
+                raw.adj_factor_nulls.map_or(0, <[bool]>::len),
+            ),
         ] {
             if len != 0 && len != n {
                 return Err(format!(
@@ -270,12 +273,11 @@ impl PriceMatrices {
             #[inline]
             fn get(&self, d: i32) -> Option<u32> {
                 match self {
-                    DateRow::Compact { base, idx } => {
-                        d.checked_sub(*base)
-                            .and_then(|o| usize::try_from(o).ok())
-                            .and_then(|o| idx.get(o).copied())
-                            .filter(|&v| v != u32::MAX)
-                    }
+                    DateRow::Compact { base, idx } => d
+                        .checked_sub(*base)
+                        .and_then(|o| usize::try_from(o).ok())
+                        .and_then(|o| idx.get(o).copied())
+                        .filter(|&v| v != u32::MAX),
                     DateRow::Sparse(m) => m.get(&d).copied(),
                 }
             }
@@ -291,11 +293,18 @@ impl PriceMatrices {
                     DateRow::Compact { base: first, idx }
                 } else {
                     DateRow::Sparse(
-                        raw.uniq_dates.iter().enumerate().map(|(i, &d)| (d, i as u32)).collect(),
+                        raw.uniq_dates
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &d)| (d, i as u32))
+                            .collect(),
                     )
                 }
             }
-            _ => DateRow::Compact { base: 0, idx: Vec::new() },
+            _ => DateRow::Compact {
+                base: 0,
+                idx: Vec::new(),
+            },
         };
 
         // Per-row flat matrix cell = date_row * n_assets + asset code, fused
@@ -495,7 +504,10 @@ struct NeumaierSum {
 impl NeumaierSum {
     #[inline]
     fn new() -> Self {
-        Self { total: 0.0, comp: 0.0 }
+        Self {
+            total: 0.0,
+            comp: 0.0,
+        }
     }
 
     #[inline]
@@ -563,7 +575,11 @@ impl CostConfig {
     fn commission(&self, notional: Decimal) -> Decimal {
         let calculated = notional * self.commission_rate;
         // CPython max(a, b) = b if b > a else a
-        let chosen = if self.min_commission > calculated { self.min_commission } else { calculated };
+        let chosen = if self.min_commission > calculated {
+            self.min_commission
+        } else {
+            calculated
+        };
         round2(chosen)
     }
 
@@ -605,8 +621,18 @@ struct Lookup<'a> {
 impl<'a> Lookup<'a> {
     fn new(input: &FillSimulateInput<'a>) -> Self {
         let n_assets = input.asset_ids.len();
-        let date_row = input.p_dates.iter().enumerate().map(|(i, &d)| (d, i)).collect();
-        let asset_col = input.asset_ids.iter().enumerate().map(|(i, a)| (a.as_str(), i)).collect();
+        let date_row = input
+            .p_dates
+            .iter()
+            .enumerate()
+            .map(|(i, &d)| (d, i))
+            .collect();
+        let asset_col = input
+            .asset_ids
+            .iter()
+            .enumerate()
+            .map(|(i, a)| (a.as_str(), i))
+            .collect();
         Self {
             n_assets,
             date_row,
@@ -671,11 +697,17 @@ struct Positions {
 
 impl Positions {
     fn new() -> Self {
-        Self { slots: Vec::new(), index: HashMap::new(), live: 0 }
+        Self {
+            slots: Vec::new(),
+            index: HashMap::new(),
+            live: 0,
+        }
     }
 
     fn get(&self, asset: &str) -> Option<i64> {
-        self.index.get(asset).and_then(|&i| self.slots[i].as_ref().map(|p| p.qty))
+        self.index
+            .get(asset)
+            .and_then(|&i| self.slots[i].as_ref().map(|p| p.qty))
     }
 
     /// dict[key] = qty on buy: in-place when live, else append at end.
@@ -686,7 +718,10 @@ impl Positions {
             }
             _ => {
                 self.index.insert(asset.to_string(), self.slots.len());
-                self.slots.push(Some(Position { asset: asset.to_string(), qty }));
+                self.slots.push(Some(Position {
+                    asset: asset.to_string(),
+                    qty,
+                }));
                 self.live += 1;
             }
         }
@@ -708,7 +743,10 @@ impl Positions {
     }
 
     fn live_assets(&self) -> Vec<String> {
-        self.slots.iter().filter_map(|s| s.as_ref().map(|p| p.asset.clone())).collect()
+        self.slots
+            .iter()
+            .filter_map(|s| s.as_ref().map(|p| p.asset.clone()))
+            .collect()
     }
 
     fn iter_live(&self) -> impl Iterator<Item = &Position> {
@@ -746,7 +784,12 @@ fn limit_pct_for(asset_id: &str, limits: &LimitsConfig) -> f64 {
 /// Rules-layer tradability as constructed by AShareFillSimulator (S15):
 /// fresh StatusTracker (no ST/delist data) + no suspension lookup, so the
 /// only effective gate is detect_limit over the bar.
-fn check_tradable(lk: &Lookup, rc: Option<(usize, usize)>, asset: &str, limits: &LimitsConfig) -> bool {
+fn check_tradable(
+    lk: &Lookup,
+    rc: Option<(usize, usize)>,
+    asset: &str,
+    limits: &LimitsConfig,
+) -> bool {
     let (r, c) = match rc {
         Some(rc) => rc,
         // Absent row → bar of zeros → pre_close 0 → detect_limit NONE.
@@ -814,7 +857,11 @@ fn apply_volume_constraint(qty: i64, volume: f64, max_volume_pct: f64) -> (i64, 
         // 0.001 * (participation_rate / max_volume_pct) ** 0.5, same op order
         // and same libm pow as CPython; then min(·, 0.01).
         volume_slippage_pct = 0.001 * pow_half(participation_rate / max_volume_pct);
-        volume_slippage_pct = if 0.01 < volume_slippage_pct { 0.01 } else { volume_slippage_pct };
+        volume_slippage_pct = if 0.01 < volume_slippage_pct {
+            0.01
+        } else {
+            volume_slippage_pct
+        };
     }
     (clipped, volume_slippage_pct)
 }
@@ -925,7 +972,11 @@ fn calculate_sell_qty(
     let sell_value = current_value - target_value;
     let sell_qty = round_lot(sell_value / price);
     // min(sell_qty, current_qty)
-    if sell_qty > current_qty { current_qty } else { sell_qty }
+    if sell_qty > current_qty {
+        current_qty
+    } else {
+        sell_qty
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -957,7 +1008,11 @@ fn calculate_buy_qty(
     let buy_value = if b < a { b } else { a };
     let buy_qty = round_lot(buy_value / price);
     // max(buy_qty, 0)
-    if buy_qty > 0 { buy_qty } else { 0 }
+    if buy_qty > 0 {
+        buy_qty
+    } else {
+        0
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -979,7 +1034,10 @@ fn calculate_nav(cash: f64, positions: &Positions, td: i32, lk: &Lookup) -> f64 
 /// Run the fill kernel. Pure function: no Python callbacks, no globals,
 /// no RNG. Errors only on malformed inputs (shape mismatch, unparseable
 /// decimal, unsupported granularity).
-pub fn fill_simulate(input: &FillSimulateInput<'_>, config: &FillKernelConfig) -> Result<KernelOutput, String> {
+pub fn fill_simulate(
+    input: &FillSimulateInput<'_>,
+    config: &FillKernelConfig,
+) -> Result<KernelOutput, String> {
     if config.granularity != "daily" {
         return Err(format!(
             "fill_kernel: granularity {:?} not supported yet (R1 = daily; \
@@ -1067,18 +1125,35 @@ pub fn fill_simulate(input: &FillSimulateInput<'_>, config: &FillKernelConfig) -
                 Some(q) if q > 0 => q,
                 _ => continue,
             };
-            let target_w = first_seen.get(asset.as_str()).map(|&i| vals[i]).unwrap_or(0.0);
+            let target_w = first_seen
+                .get(asset.as_str())
+                .map(|&i| vals[i])
+                .unwrap_or(0.0);
             let rc = lk.row_col(td, asset);
             let price = lk.cell_rc(lk.close, rc);
-            let current_w = if nav > 0.0 { (qty as f64 * price) / nav } else { 0.0 };
+            let current_w = if nav > 0.0 {
+                (qty as f64 * price) / nav
+            } else {
+                0.0
+            };
             // S09 band: sell when current exceeds target by > 0.001.
             if current_w > target_w + 0.001 {
                 let sell_qty = calculate_sell_qty(
-                    &lk, rc, qty, current_w, target_w, nav, td, asset,
-                    &buy_dates, &config.limits,
+                    &lk,
+                    rc,
+                    qty,
+                    current_w,
+                    target_w,
+                    nav,
+                    td,
+                    asset,
+                    &buy_dates,
+                    &config.limits,
                 );
                 if sell_qty > 0 {
-                    if let Some(f) = execute_fill(&lk, rc, sell_qty, true, &config.cost, config.max_volume_pct)? {
+                    if let Some(f) =
+                        execute_fill(&lk, rc, sell_qty, true, &config.cost, config.max_volume_pct)?
+                    {
                         // S26 cash accounting.
                         cash += f.notional - f.total_cost;
                         positions.apply_sell(asset, f.qty);
@@ -1108,14 +1183,27 @@ pub fn fill_simulate(input: &FillSimulateInput<'_>, config: &FillKernelConfig) -
             let current_qty = positions.get(asset).unwrap_or(0);
             let rc = lk.row_col(td, asset);
             let price = lk.cell_rc(lk.close, rc);
-            let current_w = if nav > 0.0 { (current_qty as f64 * price) / nav } else { 0.0 };
+            let current_w = if nav > 0.0 {
+                (current_qty as f64 * price) / nav
+            } else {
+                0.0
+            };
             // S09 band: buy when current is below target by > 0.001.
             if current_w < target_w - 0.001 {
                 let buy_qty = calculate_buy_qty(
-                    &lk, rc, cash, nav, target_w, current_w, asset, &config.limits,
+                    &lk,
+                    rc,
+                    cash,
+                    nav,
+                    target_w,
+                    current_w,
+                    asset,
+                    &config.limits,
                 );
                 if buy_qty > 0 {
-                    if let Some(f) = execute_fill(&lk, rc, buy_qty, false, &config.cost, config.max_volume_pct)? {
+                    if let Some(f) =
+                        execute_fill(&lk, rc, buy_qty, false, &config.cost, config.max_volume_pct)?
+                    {
                         cash -= f.notional + f.total_cost;
                         positions.set(asset, current_qty + f.qty);
                         buy_dates.insert(asset.clone(), td);
@@ -1230,12 +1318,25 @@ mod tests {
     fn cost_quantization_half_up() {
         let c = cfg();
         // 100000 × 0.0003 = 30.00
-        assert_eq!(c.cost.commission(Decimal::from_str("100000").unwrap()).to_string(), "30.00");
+        assert_eq!(
+            c.cost
+                .commission(Decimal::from_str("100000").unwrap())
+                .to_string(),
+            "30.00"
+        );
         // Below minimum → 5.00
-        assert_eq!(c.cost.commission(Decimal::from_str("1000").unwrap()).to_string(), "5.00");
+        assert_eq!(
+            c.cost
+                .commission(Decimal::from_str("1000").unwrap())
+                .to_string(),
+            "5.00"
+        );
         // Sell stamp: 100000 × 0.0005 = 50.00; buy side → 0 (sell_only)
         let n = Decimal::from_str("100000").unwrap();
-        assert_eq!(c.cost.stamp_duty(n, true), Decimal::from_str("50.00").unwrap());
+        assert_eq!(
+            c.cost.stamp_duty(n, true),
+            Decimal::from_str("50.00").unwrap()
+        );
         assert_eq!(c.cost.stamp_duty(n, false), Decimal::ZERO);
         // Slippage: 100000 × 0.0001 = 10.00
         assert_eq!(c.cost.slippage_pct(n), Decimal::from_str("10.00").unwrap());
@@ -1246,10 +1347,18 @@ mod tests {
         let mut c = cfg();
         c.granularity = "minute".to_string();
         let input = FillSimulateInput {
-            w_dates: &[], w_assets: &[], w_weights: &[],
-            p_dates: &[], asset_ids: &[],
-            open: &[], high: &[], low: &[], close: &[], volume: &[],
-            adj_factor: &[], prev_close: &[],
+            w_dates: &[],
+            w_assets: &[],
+            w_weights: &[],
+            p_dates: &[],
+            asset_ids: &[],
+            open: &[],
+            high: &[],
+            low: &[],
+            close: &[],
+            volume: &[],
+            adj_factor: &[],
+            prev_close: &[],
             initial_cash: 0.0,
         };
         assert!(fill_simulate(&input, &c).is_err());
@@ -1270,12 +1379,37 @@ mod tests {
     ) -> (Vec<i32>, Vec<String>, RawPriceRows<'static>) {
         // leaks are test-only fixtures (tiny, process-lived)
         let uniq_o: &'static [i32] = Box::leak(uniq.to_vec().into_boxed_slice());
-        let dates_o: &'static [i32] = Box::leak(rows.iter().map(|r| r.0).collect::<Vec<_>>().into_boxed_slice());
-        let codes_o: &'static [u32] = Box::leak(rows.iter().map(|r| r.1).collect::<Vec<_>>().into_boxed_slice());
-        let cats_o: &'static [String] = Box::leak(cats.iter().map(|s| s.to_string()).collect::<Vec<_>>().into_boxed_slice());
-        let vals_o: &'static [f64] = Box::leak(rows.iter().map(|r| r.2).collect::<Vec<_>>().into_boxed_slice());
+        let dates_o: &'static [i32] = Box::leak(
+            rows.iter()
+                .map(|r| r.0)
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        );
+        let codes_o: &'static [u32] = Box::leak(
+            rows.iter()
+                .map(|r| r.1)
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        );
+        let cats_o: &'static [String] = Box::leak(
+            cats.iter()
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        );
+        let vals_o: &'static [f64] = Box::leak(
+            rows.iter()
+                .map(|r| r.2)
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        );
         let nulls_o: Option<&'static [bool]> = if rows.iter().any(|r| r.3.is_some()) {
-            Some(Box::leak(rows.iter().map(|r| r.3.unwrap_or(false)).collect::<Vec<_>>().into_boxed_slice()))
+            Some(Box::leak(
+                rows.iter()
+                    .map(|r| r.3.unwrap_or(false))
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
+            ))
         } else {
             None
         };
@@ -1286,14 +1420,24 @@ mod tests {
             row_dates: dates_o,
             row_codes: codes_o,
             categories: cats_o,
-            open: vals_o, open_nulls: nulls_o,
-            high: vals_o, high_nulls: nulls_o,
-            low: vals_o, low_nulls: nulls_o,
-            close: vals_o, close_nulls: nulls_o,
-            volume: vals_o, volume_nulls: nulls_o,
-            adj_factor: vals_o, adj_factor_nulls: nulls_o,
+            open: vals_o,
+            open_nulls: nulls_o,
+            high: vals_o,
+            high_nulls: nulls_o,
+            low: vals_o,
+            low_nulls: nulls_o,
+            close: vals_o,
+            close_nulls: nulls_o,
+            volume: vals_o,
+            volume_nulls: nulls_o,
+            adj_factor: vals_o,
+            adj_factor_nulls: nulls_o,
         };
-        (uniq.to_vec(), cats.iter().map(|s| s.to_string()).collect(), raw)
+        (
+            uniq.to_vec(),
+            cats.iter().map(|s| s.to_string()).collect(),
+            raw,
+        )
     }
 
     #[test]
@@ -1333,9 +1477,9 @@ mod tests {
         let (_, _, raw) = raw_rows(&uniq, &rows, &["A"]);
         let m = PriceMatrices::build(&raw).unwrap();
         assert_eq!(m.close[0], 12.0); // last write wins
-        // sorted rows [r0, r1 (same cell), r2]: close_flat = [12, 12, 15];
-        // prev[r0] = own = 12; prev[r1] = close_flat[r0] = 12; prev[r2] = 12;
-        // back-scatter frame order → cell(d0) = prev[r1] = 12.
+                                      // sorted rows [r0, r1 (same cell), r2]: close_flat = [12, 12, 15];
+                                      // prev[r0] = own = 12; prev[r1] = close_flat[r0] = 12; prev[r2] = 12;
+                                      // back-scatter frame order → cell(d0) = prev[r1] = 12.
         assert_eq!(m.prev_close[0], 12.0);
         assert_eq!(m.prev_close[1], 12.0); // d1 prev = final d0 close (12)
     }
@@ -1346,7 +1490,7 @@ mod tests {
         let uniq = [D0, D0 + 1];
         // (date, code, value, null) — value NaN for the literal-NaN row.
         let rows = [
-            (D0, 0, 0.0, Some(true)),   // null close → 0.0; null adj → 1.0
+            (D0, 0, 0.0, Some(true)),    // null close → 0.0; null adj → 1.0
             (D0 + 1, 0, f64::NAN, None), // literal NaN → propagates in every field
         ];
         let (_, _, raw) = raw_rows(&uniq, &rows, &["A"]);
@@ -1371,14 +1515,20 @@ mod tests {
         // matrices must be identical.
         let uniq = [D0, D0 + 1, D0 + 2];
         let sorted_rows = [
-            (D0, 0, 10.0, None), (D0, 1, 20.0, None),
-            (D0 + 1, 0, 11.0, None), (D0 + 1, 1, 21.0, None),
-            (D0 + 2, 0, 12.0, None), (D0 + 2, 1, 22.0, None),
+            (D0, 0, 10.0, None),
+            (D0, 1, 20.0, None),
+            (D0 + 1, 0, 11.0, None),
+            (D0 + 1, 1, 21.0, None),
+            (D0 + 2, 0, 12.0, None),
+            (D0 + 2, 1, 22.0, None),
         ];
         let shuffled_rows = [
-            (D0 + 1, 0, 11.0, None), (D0 + 2, 1, 22.0, None),
-            (D0, 0, 10.0, None), (D0, 1, 20.0, None),
-            (D0 + 2, 0, 12.0, None), (D0 + 1, 1, 21.0, None),
+            (D0 + 1, 0, 11.0, None),
+            (D0 + 2, 1, 22.0, None),
+            (D0, 0, 10.0, None),
+            (D0, 1, 20.0, None),
+            (D0 + 2, 0, 12.0, None),
+            (D0 + 1, 1, 21.0, None),
         ];
         let (_, _, raw_a) = raw_rows(&uniq, &sorted_rows, &["A", "B"]);
         let (_, _, raw_b) = raw_rows(&uniq, &shuffled_rows, &["A", "B"]);

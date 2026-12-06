@@ -36,7 +36,9 @@ pub struct PyCostModel {
 impl PyCostModel {
     #[new]
     fn new() -> Self {
-        Self { inner: CostModel::for_cn() }
+        Self {
+            inner: CostModel::for_cn(),
+        }
     }
 
     /// Bilateral commission (float notional in local currency → float result).
@@ -83,26 +85,32 @@ impl From<RiskSnapshot> for PyRiskSnapshot {
     fn from(s: RiskSnapshot) -> Self {
         Self {
             gross_leverage: s.gross_leverage,
-            net_leverage:   s.net_leverage,
-            drawdown:       s.drawdown,
-            var_95:         s.var_95,
+            net_leverage: s.net_leverage,
+            drawdown: s.drawdown,
+            var_95: s.var_95,
         }
     }
 }
 
 #[pyfunction]
 fn cost_model_cn() -> PyCostModel {
-    PyCostModel { inner: CostModel::for_cn() }
+    PyCostModel {
+        inner: CostModel::for_cn(),
+    }
 }
 
 #[pyfunction]
 fn cost_model_us() -> PyCostModel {
-    PyCostModel { inner: CostModel::for_us() }
+    PyCostModel {
+        inner: CostModel::for_us(),
+    }
 }
 
 #[pyfunction]
 fn cost_model_hk() -> PyCostModel {
-    PyCostModel { inner: CostModel::for_hk() }
+    PyCostModel {
+        inner: CostModel::for_hk(),
+    }
 }
 
 /// R1/R1.5 Rust fill kernel — bit-exact port of ``AShareFillSimulator``'s
@@ -151,9 +159,8 @@ fn fill_simulate<'py>(
     initial_cash: f64,
     config_json: &str,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let config: FillKernelConfig = serde_json::from_str(config_json).map_err(|e| {
-        PyValueError::new_err(format!("fill_simulate: bad config JSON: {e}"))
-    })?;
+    let config: FillKernelConfig = serde_json::from_str(config_json)
+        .map_err(|e| PyValueError::new_err(format!("fill_simulate: bad config JSON: {e}")))?;
 
     macro_rules! slice1 {
         ($arr:expr) => {
@@ -332,8 +339,8 @@ fn engine_loop<'py>(
             .map_err(|e| PyValueError::new_err(format!("engine_loop: fill config: {e}")))?,
     };
 
-    let out = engine_loop_core(&input)
-        .map_err(|e| PyValueError::new_err(format!("engine_loop: {e}")))?;
+    let out =
+        engine_loop_core(&input).map_err(|e| PyValueError::new_err(format!("engine_loop: {e}")))?;
 
     let d = PyDict::new_bound(py);
 
@@ -366,49 +373,82 @@ fn engine_loop<'py>(
     // forced exits
     d.set_item(
         "fe_trade_date",
-        out.forced_exits.iter().map(|e| e.trade_date).collect::<Vec<_>>(),
+        out.forced_exits
+            .iter()
+            .map(|e| e.trade_date)
+            .collect::<Vec<_>>(),
     )?;
     d.set_item(
         "fe_asset_id",
-        out.forced_exits.iter().map(|e| e.asset_id.clone()).collect::<Vec<_>>(),
+        out.forced_exits
+            .iter()
+            .map(|e| e.asset_id.clone())
+            .collect::<Vec<_>>(),
     )?;
     d.set_item(
         "fe_reason",
-        out.forced_exits.iter().map(|e| e.reason.clone()).collect::<Vec<_>>(),
+        out.forced_exits
+            .iter()
+            .map(|e| e.reason.clone())
+            .collect::<Vec<_>>(),
     )?;
     d.set_item(
         "fe_urgency",
-        out.forced_exits.iter().map(|e| e.urgency.clone()).collect::<Vec<_>>(),
+        out.forced_exits
+            .iter()
+            .map(|e| e.urgency.clone())
+            .collect::<Vec<_>>(),
     )?;
     d.set_item(
         "fe_entry_price",
-        out.forced_exits.iter().map(|e| e.entry_price).collect::<Vec<_>>(),
+        out.forced_exits
+            .iter()
+            .map(|e| e.entry_price)
+            .collect::<Vec<_>>(),
     )?;
     d.set_item(
         "fe_exit_price",
-        out.forced_exits.iter().map(|e| e.exit_price).collect::<Vec<_>>(),
+        out.forced_exits
+            .iter()
+            .map(|e| e.exit_price)
+            .collect::<Vec<_>>(),
     )?;
     d.set_item(
         "fe_loss_pct",
-        out.forced_exits.iter().map(|e| e.loss_pct).collect::<Vec<_>>(),
+        out.forced_exits
+            .iter()
+            .map(|e| e.loss_pct)
+            .collect::<Vec<_>>(),
     )?;
 
     // pre-trade decisions (decision_id assigned Python-side)
     d.set_item(
         "dec_trade_date",
-        out.decisions.iter().map(|r| r.trade_date).collect::<Vec<_>>(),
+        out.decisions
+            .iter()
+            .map(|r| r.trade_date)
+            .collect::<Vec<_>>(),
     )?;
     d.set_item(
         "dec_asset_id",
-        out.decisions.iter().map(|r| r.asset_id.clone()).collect::<Vec<_>>(),
+        out.decisions
+            .iter()
+            .map(|r| r.asset_id.clone())
+            .collect::<Vec<_>>(),
     )?;
     d.set_item(
         "dec_requested_qty",
-        out.decisions.iter().map(|r| r.requested_qty).collect::<Vec<_>>(),
+        out.decisions
+            .iter()
+            .map(|r| r.requested_qty)
+            .collect::<Vec<_>>(),
     )?;
     d.set_item(
         "dec_approved_qty",
-        out.decisions.iter().map(|r| r.approved_qty).collect::<Vec<_>>(),
+        out.decisions
+            .iter()
+            .map(|r| r.approved_qty)
+            .collect::<Vec<_>>(),
     )?;
     d.set_item(
         "dec_decision",
@@ -416,11 +456,17 @@ fn engine_loop<'py>(
     )?;
     d.set_item(
         "dec_reasons",
-        out.decisions.iter().map(|r| r.reasons.clone()).collect::<Vec<_>>(),
+        out.decisions
+            .iter()
+            .map(|r| r.reasons.clone())
+            .collect::<Vec<_>>(),
     )?;
     d.set_item(
         "dec_policy_names",
-        out.decisions.iter().map(|r| r.policy_names.clone()).collect::<Vec<_>>(),
+        out.decisions
+            .iter()
+            .map(|r| r.policy_names.clone())
+            .collect::<Vec<_>>(),
     )?;
 
     // rebalance days + signal-detail state (CSR per side)
@@ -451,13 +497,14 @@ fn engine_loop<'py>(
     d.set_item("sd_new_weights", sd_new_weights)?;
 
     // policy-state sync
-    d.set_item("trailing_pollution_order", out.trailing_pollution_order.clone())?;
-    let (fp_a, fp_w): (Vec<String>, Vec<f64>) =
-        out.final_peak_prices.into_iter().unzip();
+    d.set_item(
+        "trailing_pollution_order",
+        out.trailing_pollution_order.clone(),
+    )?;
+    let (fp_a, fp_w): (Vec<String>, Vec<f64>) = out.final_peak_prices.into_iter().unzip();
     d.set_item("final_peak_assets", fp_a)?;
     d.set_item("final_peak_values", fp_w)?;
-    let (fa_a, fa_w): (Vec<String>, Vec<f64>) =
-        out.final_atr_values.into_iter().unzip();
+    let (fa_a, fa_w): (Vec<String>, Vec<f64>) = out.final_atr_values.into_iter().unzip();
     d.set_item("final_atr_assets", fa_a)?;
     d.set_item("final_atr_values", fa_w)?;
 

@@ -14,38 +14,38 @@ use serde::{Deserialize, Serialize};
 /// One OHLCV bar event from the market data replay.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BarEvent {
-    pub asset_id:  String,
+    pub asset_id: String,
     pub timestamp: Timestamp,
-    pub open:      Price,
-    pub high:      Price,
-    pub low:       Price,
-    pub close:     Price,
-    pub volume:    Decimal,
-    pub amount:    Decimal,
+    pub open: Price,
+    pub high: Price,
+    pub low: Price,
+    pub close: Price,
+    pub volume: Decimal,
+    pub amount: Decimal,
 }
 
 /// A strategy's intent to place an order (before risk checks).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OrderIntent {
-    pub asset_id:    String,
-    pub side:        OrderSide,
-    pub qty:         Decimal,
-    pub order_type:  OrderType,
+    pub asset_id: String,
+    pub side: OrderSide,
+    pub qty: Decimal,
+    pub order_type: OrderType,
     pub limit_price: Option<Price>,
 }
 
 /// Confirmed fill event from the matching / simulation layer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FillEvent {
-    pub fill_id:    String,
-    pub order_id:   String,
-    pub asset_id:   String,
-    pub side:       OrderSide,
-    pub qty:        Decimal,
-    pub price:      Price,
+    pub fill_id: String,
+    pub order_id: String,
+    pub asset_id: String,
+    pub side: OrderSide,
+    pub qty: Decimal,
+    pub price: Price,
     pub commission: Decimal,
     pub stamp_duty: Decimal,
-    pub slippage:   Decimal,
+    pub slippage: Decimal,
 }
 
 /// Strategy callbacks invoked by the event engine.
