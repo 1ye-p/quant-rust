@@ -21,11 +21,13 @@
 //!
 //! - [S01] next-bar execution: rebalance targets dated T+1; the window's
 //!   last day drops its rows (S04)
-//! - [S27/S28] sizing preserves signal row order; default mode = 1/n over
-//!   strength>0 assets; EqualWeight mode = |strength|>1e-9 with the
+//! - [S27/S28/S64] sizing preserves signal row order; default mode = 1/n
+//!   over strength>0 assets (renormalized — negatives drop out of the
+//!   divisor, R0 S64); EqualWeight mode = |strength|>1e-9 with the
 //!   direction split
 //! - [S31] duplicated signal assets: dict semantics — later row wins,
-//!   first position wins, n counts list entries including duplicates
+//!   first position wins, n counts positive-strength list entries
+//!   including duplicates
 //! - [S32] dual pathway: pre-trade chain only on rebalance days with
 //!   targets; check_exits every day on committed holdings
 //! - [S33] pre-trade chain: order preserved, REJECT short-circuits,
@@ -202,7 +204,8 @@ impl PolicySpec {
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum SizingMode {
     /// spec.sizer is None: 1/n over strength > 0 assets in signal order
-    /// (n counts list entries including duplicates; dict dedups).
+    /// (R0 S64 renormalization: n counts positive-strength entries only,
+    /// duplicates included; dict dedups — negatives never touch n).
     #[serde(rename = "default")]
     Default1N,
     /// EqualWeightSizer: |strength| > 1e-9; allow_short=False keeps
@@ -459,8 +462,13 @@ fn size_signals(sigs: &[(String, f64, u8)], mode: SizingMode) -> OrderedF64 {
     let mut w = OrderedF64::new();
     match mode {
         SizingMode::Default1N => {
-            // n counts list entries (duplicates included); dict dedups.
-            let n = sigs.len();
+            // Oracle (engine.py default sizing, R0 S64): filter to
+            // strength > 0 FIRST, then 1/n over that set — negatives
+            // neither enter the dict nor count toward n (renormalized;
+            // single positive pick → 1.0, all-negative → empty targets).
+            // n counts positive-strength list entries, duplicates
+            // included; the emitted dict dedups (S31 later-row-wins).
+            let n = sigs.iter().filter(|(_, s, _)| *s > 0.0).count();
             if n == 0 {
                 return w;
             }
@@ -1768,6 +1776,92 @@ mod tests {
         ];
         let out = engine_loop(&input_for(days.to_vec(), mats, sigs, vec![])).unwrap();
         assert!((out.weights[0].target_weight - 1.0 / 3.0).abs() < 1e-15);
+    }
+
+    #[test]
+    fn s64_single_positive_pick_renormalized_to_full_weight() {
+        // 2 signals, 1 negative: the positive survivor must get 1.0
+        // (renormalized over the positive set), NOT 0.5 (1/n over all
+        // emitted) — the R3-P2H minimal reproduction.
+        let days = [D0, D0 + 1];
+        let mats = matrices(&days, &[("A", &[100.0, 100.0]), ("B", &[50.0, 50.0])]);
+        let sigs = vec![
+            vec![("A".into(), 0.7, 0u8), ("B".into(), -0.4, 0u8)],
+            vec![],
+        ];
+        let out = engine_loop(&input_for(days.to_vec(), mats, sigs, vec![])).unwrap();
+        let a_rows: Vec<&WeightRow> = out.weights.iter().filter(|w| w.asset_id == "A").collect();
+        assert_eq!(a_rows.len(), 1);
+        assert!((a_rows[0].target_weight - 1.0).abs() < 1e-15);
+        assert!(out.weights.iter().all(|w| w.asset_id != "B"));
+    }
+
+    #[test]
+    fn s64_multiple_positives_with_negatives_renormalize() {
+        // Scenario 1: 1 positive + 1 negative → the positive gets 1.0
+        // (same minimal shape as s64_single_positive..., via 2-asset mats).
+        let days = [D0, D0 + 1];
+        let mats = matrices(&days, &[("A", &[100.0, 100.0]), ("B", &[50.0, 50.0])]);
+        let sigs = vec![
+            vec![("A".into(), 0.9, 0u8), ("B".into(), -0.9, 0u8)],
+            vec![],
+        ];
+        let out = engine_loop(&input_for(days.to_vec(), mats, sigs, vec![])).unwrap();
+        let a_w: Vec<f64> = out
+            .weights
+            .iter()
+            .filter(|w| w.asset_id == "A")
+            .map(|w| w.target_weight)
+            .collect();
+        assert_eq!(a_w, vec![1.0]);
+        // Scenario 2: 3 entries (2 positives + 1 negative) → 1/2 each.
+        let days2 = [D0 + 10, D0 + 11];
+        let mats2 = matrices(
+            &days2,
+            &[
+                ("A", &[100.0, 100.0]),
+                ("B", &[50.0, 50.0]),
+                ("C", &[30.0, 30.0]),
+            ],
+        );
+        let sigs2 = vec![
+            vec![
+                ("A".into(), 0.5, 0u8),
+                ("B".into(), 0.5, 0u8),
+                ("C".into(), -1.0, 0u8),
+            ],
+            vec![],
+        ];
+        let out2 = engine_loop(&input_for(days2.to_vec(), mats2, sigs2, vec![])).unwrap();
+        for row in out2.weights.iter() {
+            assert!(
+                (row.target_weight - 0.5).abs() < 1e-15,
+                "expected 0.5 for {} got {}",
+                row.asset_id,
+                row.target_weight
+            );
+        }
+        assert_eq!(out2.weights.len(), 2);
+    }
+
+    #[test]
+    fn s64_all_negative_signals_empty_targets_keep_committed() {
+        // All-negative day: no target rows emitted; previously committed
+        // holdings survive (S63 downstream of S64 empty weights).
+        let days = [D0, D0 + 1, D0 + 2, D0 + 3];
+        let mats = matrices(&days, &[("A", &[100.0; 4])]);
+        let sigs = vec![
+            vec![("A".into(), 1.0, 0u8)],
+            vec![("A".into(), -0.5, 0u8)],
+            vec![("A".into(), -0.5, 0u8)],
+            vec![],
+        ];
+        let out = engine_loop(&input_for(days.to_vec(), mats, sigs, vec![])).unwrap();
+        // Only the positive day produced a weights row.
+        assert_eq!(out.weights.len(), 1);
+        assert_eq!(out.weights[0].trade_date, D0 + 1);
+        // Committed holding survives the all-negative days (no sell fill).
+        assert!(out.fills.fills_side.iter().all(|s| s != "sell"));
     }
 
     #[test]
